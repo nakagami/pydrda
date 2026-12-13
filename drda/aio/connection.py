@@ -49,26 +49,72 @@ async def _read_dss(stream):
     dss_type = b[3] & 0b1111
     chained = b[3] & 0b01000000
     correlation_id = int.from_bytes(b[4:6],  byteorder='big')
-    obj_ln = int.from_bytes(await stream.recv(2), byteorder='big')
-    code_point = int.from_bytes(await stream.recv(2), byteorder='big')
+    if dss_ln & 0x8000 and dss_ln != 0xFFFF:
+        raise ConnectionError("invalid DSS length")
+    obj_ln_bytes = await stream.recv(2)
+    code_point_bytes = await stream.recv(2)
+    if len(obj_ln_bytes) != 2 or len(code_point_bytes) != 2:
+        raise ConnectionError("truncated DSS object header")
+    obj_ln = int.from_bytes(obj_ln_bytes, byteorder='big')
+    code_point = int.from_bytes(code_point_bytes, byteorder='big')
     more_data = False
 
     if dss_ln == 0xFFFF:
-        assert code_point == 0x241B     # QRYDTA
-        assert obj_ln == 32772      # 0x8004 protocol magic
-        obj = await stream.recv(32757)   # 0x7fff - 6 - 4
-        # !! assumes there is only 1 additional "page".. not sure what controls this
-        # !! worried it depends on QRYBLKSZ (which is 65535 below)
-        next_ln = int.from_bytes(await stream.recv(2), byteorder='big')
-        extra = await stream.recv(next_ln-2)
-        obj += extra
-        if next_ln == 0x7ffe:
-            more_data = True
+        # Continued DSS segments are 32767 bytes; only the first segment
+        # contains the object-length and code-point fields.
+        obj_parts = []
+        first = await stream.recv(32757)
+        if len(first) != 32757:
+            raise ConnectionError("truncated DSS continuation segment")
+        obj_parts.append(first)
+        while True:
+            next_ln_bytes = await stream.recv(2)
+            if len(next_ln_bytes) != 2:
+                raise ConnectionError("truncated DSS continuation length")
+            next_ln = int.from_bytes(next_ln_bytes, byteorder='big')
+            continued = next_ln & 0x8000
+            segment_ln = next_ln & 0x7FFF
+            if segment_ln < 2:
+                raise ConnectionError("invalid DSS continuation length")
+            if continued and next_ln != 0xFFFF:
+                raise ConnectionError("invalid DSS continuation length")
+            segment = await stream.recv(segment_ln - 2)
+            if len(segment) != segment_ln - 2:
+                raise ConnectionError("truncated DSS continuation segment")
+            obj_parts.append(segment)
+            if not continued:
+                more_data = code_point == cp.QRYDTA and segment_ln == 0x7FFE
+                break
+        obj = b''.join(obj_parts)
+        if obj_ln == 0x8008:
+            # Extended-length Layer-B objects include a four-byte payload length.
+            if len(obj) < 4:
+                raise ConnectionError("truncated DSS extended length")
+            extended_length = int.from_bytes(obj[:4], byteorder='big')
+            obj = obj[4:]
+            if len(obj) != extended_length:
+                raise ConnectionError("invalid extended DSS object length")
+        elif obj_ln == 0x8004:
+            pass
+        elif obj_ln & 0x8000:
+            raise ConnectionError("invalid DSS object length marker")
+        elif obj_ln < 4 or obj_ln != len(obj) + 4:
+            raise ConnectionError("invalid DSS object length")
     else:
-        obj = await stream.recv(obj_ln - 4)
-        if (len(obj) != dss_ln - 10) or (obj_ln != dss_ln - 6):
+        obj = await stream.recv(dss_ln - 10)
+        if len(obj) != dss_ln - 10:
             raise ConnectionError("invalid DSS packet from socket")
-        assert len(obj) == (obj_ln - 4)
+        if obj_ln == 0x8008:
+            if len(obj) < 4:
+                raise ConnectionError("truncated DSS extended length")
+            extended_length = int.from_bytes(obj[:4], byteorder='big')
+            obj = obj[4:]
+            if len(obj) != extended_length:
+                raise ConnectionError("invalid extended DSS object length")
+        elif obj_ln != 0x8004 and obj_ln & 0x8000:
+            raise ConnectionError("invalid DSS object length marker")
+        elif not obj_ln & 0x8000 and obj_ln != dss_ln - 6:
+            raise ConnectionError("invalid DSS object length")
 
     return dss_type, chained, correlation_id, code_point, obj, more_data
 
@@ -109,30 +155,11 @@ class AsyncConnection(Connection):
         qryinsid = 0         # query instance ID from OPNQRYRM, needed for CNTQRY on LOB queries
         cntqry_cur_id = 1    # correlation ID to use for CNTQRY (matches the OPNQRY request)
         extdta_list = []     # accumulate EXTDTA objects for LOB columns
+        qrydta = bytearray()
+        qrydta_more_data = False
         while True:
             while chained:
                 dss_type, chained, correlation_id, code_point, obj, more_data = await _read_dss(self.sock)
-                _X_chained = False
-                while more_data:
-                    # server is waiting for us to request more query data
-                    # may want to check code_point here
-                    await _write_request_dss(
-                        self.sock,
-                        ddm.packCNTQRY(
-                            self.pkgid, self.pkgcnstkn, self.pkgsn, self.database, self.qryblksz,
-                        ),
-                        1, False, True
-                    )
-                    _X_dss_type, _X_chained, _X_correlation_id, _X_xcode_point, extra_obj, more_data = await _read_dss(self.sock)
-                    obj += extra_obj
-                # Drain any chained packets (e.g. ENDQRYRM, SQLCARD) after the last page
-                while _X_chained:
-                    _X_dss_type, _X_chained, _X_correlation_id, _X_code_point, _drain_obj, _ = await _read_dss(self.sock)
-                    if _X_code_point == cp.ENDQRYRM:
-                        need_cntqry = False
-                    elif _X_code_point == cp.SQLCARD:
-                        if err is None:
-                            err, _ = ddm.parse_sqlcard(_drain_obj, self.encoding, self.endian)
                 if code_point == cp.SQLERRRM:
                     err_msg = ddm.parse_reply(obj).get(cp.SRVDGN)
                 elif code_point == cp.SQLCARD:
@@ -156,6 +183,7 @@ class AsyncConnection(Connection):
                     need_cntqry = True
                 elif code_point in (cp.ENDQRYRM, cp.ENDUOWRM):
                     more_data = False
+                    qrydta_more_data = False
                     need_cntqry = False
                 elif code_point == cp.EXTDTA:
                     extdta_list.append(obj)
@@ -167,20 +195,33 @@ class AsyncConnection(Connection):
                     # [(DRDA_TYPE_xxxx, size_binary), ...]
                     qrydsc = [(c[0], c[1:]) for c in [b[i:i+3] for i in range(0, len(b), 3)]]
                 elif code_point == cp.QRYDTA:
-                    stream = io.BytesIO(obj)
-                    try:
-                        while b := utils.read_from_stream(stream, 2):
-                            if b[0] != 0xff:
-                                break
-                            r = []
-                            for t, ps in qrydsc:
-                                v = utils.read_field(t, ps, stream, self.endian)
-                                r.append(v)
-                            results.append(tuple(r))
-                    except Exception:
-                        pass
+                    qrydta += obj
+                    qrydta_more_data = more_data
 
-            if need_cntqry:
+            if qrydta and not qrydta_more_data:
+                stream = io.BytesIO(qrydta)
+                while b := utils.read_from_stream(stream, 2):
+                    if b[0] != 0xff:
+                        break
+                    r = []
+                    for t, ps in qrydsc:
+                        v = utils.read_field(t, ps, stream, self.endian)
+                        r.append(v)
+                    results.append(tuple(r))
+                qrydta.clear()
+
+            if qrydta_more_data:
+                cntqry_pkt = ddm.packCNTQRY(
+                    self.pkgid, self.pkgcnstkn, self.pkgsn,
+                    self.database, self.qryblksz,
+                    qryinsid=qryinsid,
+                )
+                await _write_request_dss(
+                    self.sock, cntqry_pkt, cntqry_cur_id, False, True
+                )
+                qrydta_more_data = False
+                chained = True
+            elif need_cntqry:
                 cntqry_pkt = ddm.packCNTQRY(
                     self.pkgid, self.pkgcnstkn, self.pkgsn, self.database, self.qryblksz,
                     qryinsid=qryinsid,
@@ -195,38 +236,68 @@ class AsyncConnection(Connection):
             else:
                 break
 
-        if extdta_list and qrydsc and results:
+        if qrydsc and results:
             _inline_lob_types = (
                 utils.DRDA_TYPE_LOBBYTES, utils.DRDA_TYPE_NLOBBYTES,
                 utils.DRDA_TYPE_LOBCSBCS, utils.DRDA_TYPE_NLOBCSBCS,
             )
-            _lob_types = (
+            _lob_locator_types = (
                 utils.DRDA_TYPE_LOBLOC, utils.DRDA_TYPE_NLOBLOC,
                 utils.DRDA_TYPE_CLOBLOC, utils.DRDA_TYPE_NCLOBLOC,
                 utils.DRDA_TYPE_DBCSCLOBLOC, utils.DRDA_TYPE_NDBCSCLOBLOC,
-            ) + _inline_lob_types
+            )
             _clob_types = (
                 utils.DRDA_TYPE_CLOBLOC, utils.DRDA_TYPE_NCLOBLOC,
                 utils.DRDA_TYPE_DBCSCLOBLOC, utils.DRDA_TYPE_NDBCSCLOBLOC,
                 utils.DRDA_TYPE_LOBCSBCS, utils.DRDA_TYPE_NLOBCSBCS,
             )
-            lob_col_indices = [i for i, (t, _) in enumerate(qrydsc) if t in _lob_types]
+            _nullable_lob_types = (
+                utils.DRDA_TYPE_NLOBBYTES, utils.DRDA_TYPE_NLOBCSBCS,
+                utils.DRDA_TYPE_NLOBLOC, utils.DRDA_TYPE_NCLOBLOC,
+                utils.DRDA_TYPE_NDBCSCLOBLOC,
+            )
+            _dbcs_clob_types = (
+                utils.DRDA_TYPE_DBCSCLOBLOC, utils.DRDA_TYPE_NDBCSCLOBLOC,
+            )
+            lob_col_indices = [
+                i for i, (t, _) in enumerate(qrydsc)
+                if t in _inline_lob_types or t in _lob_locator_types
+            ]
             extdta_idx = 0
             for row_idx in range(len(results)):
                 row = list(results[row_idx])
                 for col_idx in lob_col_indices:
-                    if row[col_idx] is not None and extdta_idx < len(extdta_list):
-                        data = extdta_list[extdta_idx]
-                        if qrydsc[col_idx][0] in _inline_lob_types:
-                            # EXTDTA for inline LOBs has a leading status byte (0x00 = valid)
-                            data = data[1:]
-                        if qrydsc[col_idx][0] in _clob_types:
-                            if qrydsc[col_idx][0] in _inline_lob_types:
-                                data = data.decode('utf-8')
-                            else:
-                                data = data.decode(self.encoding)
-                        row[col_idx] = data
-                        extdta_idx += 1
+                    value = row[col_idx]
+                    if value is None:
+                        continue
+                    placeholder = isinstance(value, utils._LobPlaceholder)
+                    if qrydsc[col_idx][0] in _lob_locator_types:
+                        locator = int.from_bytes(value, byteorder=self.endian)
+                        if locator == 0:
+                            row[col_idx] = (
+                                '' if qrydsc[col_idx][0] in _clob_types else b''
+                            )
+                            continue
+                        if locator not in utils.LOB_BY_VALUE_MARKERS:
+                            continue
+                    if placeholder and value.length == 0:
+                        row[col_idx] = '' if qrydsc[col_idx][0] in _clob_types else b''
+                        continue
+                    if extdta_idx >= len(extdta_list):
+                        raise ConnectionError("missing EXTDTA for LOB column")
+                    data = extdta_list[extdta_idx]
+                    if qrydsc[col_idx][0] in _nullable_lob_types:
+                        data = data[1:]
+                    if qrydsc[col_idx][0] in _clob_types:
+                        if qrydsc[col_idx][0] in _dbcs_clob_types:
+                            data = data.decode('utf-16-be')
+                        elif qrydsc[col_idx][0] in (
+                            utils.DRDA_TYPE_CLOBLOC,
+                            utils.DRDA_TYPE_NCLOBLOC,
+                        ) or qrydsc[col_idx][0] in _inline_lob_types:
+                            data = data.decode('utf-8')
+                    row[col_idx] = data
+                    extdta_idx += 1
                 results[row_idx] = tuple(row)
 
         if err:

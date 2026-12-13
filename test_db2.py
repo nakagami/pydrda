@@ -436,6 +436,60 @@ class TestNewTypes(unittest.TestCase):
         cur.execute("SELECT c FROM test_clob WHERE c=?", ['hello clob'])
         self.assertIsNotNone(cur.fetchone())
 
+    def test_parameterized_select_lobs_with_trailing_column(self):
+        cur = self.connection.cursor()
+        try:
+            cur.execute("DROP TABLE test_parameterized_lob")
+        except drda.OperationalError:
+            pass
+        cur.execute("""
+            CREATE TABLE test_parameterized_lob (
+                id int NOT NULL PRIMARY KEY,
+                b_not_null blob(100000) NOT NULL,
+                c_not_null clob(100000) NOT NULL,
+                b blob(100000),
+                c clob(100000),
+                created_at timestamp NOT NULL
+            )
+        """)
+        cur.execute("""
+            INSERT INTO test_parameterized_lob VALUES
+                (1, BLOB(X'01'), 'not null', NULL, NULL,
+                 TIMESTAMP('2024-01-01 00:00:00')),
+                (2, CAST('' AS BLOB(100000)), '', CAST('' AS BLOB(100000)),
+                 '', TIMESTAMP('2024-01-02 00:00:00')),
+                (3, BLOB(X'0203'), 'required clob', BLOB(X'0405'),
+                 'optional clob',
+                 TIMESTAMP('2024-01-03 03:04:05.123456')),
+                (4, BLOB(X'06'),
+                 CAST(REPEAT('x', 30000) AS CLOB(100000)) ||
+                 CAST(REPEAT('x', 30000) AS CLOB(100000)) ||
+                 CAST(REPEAT('x', 10000) AS CLOB(100000)),
+                 NULL,
+                 CAST(REPEAT('x', 30000) AS CLOB(100000)) ||
+                 CAST(REPEAT('x', 30000) AS CLOB(100000)) ||
+                 CAST(REPEAT('x', 10000) AS CLOB(100000)),
+                 TIMESTAMP('2024-01-04 00:00:00'))
+        """)
+
+        cur.execute("""
+            SELECT id, b_not_null, c_not_null, b, c, created_at
+            FROM test_parameterized_lob
+            WHERE id >= ?
+            ORDER BY id
+        """, [1])
+
+        self.assertEqual(cur.fetchall(), [
+            (1, b'\x01', 'not null', None, None,
+             datetime.datetime(2024, 1, 1)),
+            (2, b'', '', b'', '', datetime.datetime(2024, 1, 2)),
+            (3, b'\x02\x03', 'required clob', b'\x04\x05',
+             'optional clob',
+             datetime.datetime(2024, 1, 3, 3, 4, 5, 123456)),
+            (4, b'\x06', 'x' * 70000, None, 'x' * 70000,
+             datetime.datetime(2024, 1, 4)),
+        ])
+
     def test_decfloat(self):
         cur = self.connection.cursor()
         try:

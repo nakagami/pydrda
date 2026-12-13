@@ -116,6 +116,8 @@ DRDA_TYPE_NLOBBYTES = 0xC9   # inline BLOB (nullable)
 DRDA_TYPE_LOBCSBCS = 0xCE   # inline CLOB single-byte char (non-nullable)
 DRDA_TYPE_NLOBCSBCS = 0xCF  # inline CLOB single-byte char (nullable)
 
+LOB_BY_VALUE_MARKERS = frozenset((0x8000, 0x8002, 0x8004, 0x8006, 0x8008))
+
 
 def _dpd_decode(dpd):
     """Decode a 10-bit DPD (Densely Packed Decimal) value to 3 decimal digits."""
@@ -275,6 +277,13 @@ _STRUCT_FLOAT8_BE = struct.Struct('>d')
 _STRUCT_FLOAT8_LE = struct.Struct('<d')
 
 
+class _LobPlaceholder:
+    __slots__ = ('length',)
+
+    def __init__(self, length):
+        self.length = length
+
+
 def _extract_length(ps: bytes) -> int:
     """
     Extract byte length from a DRDA descriptor field, masking out the high
@@ -402,13 +411,17 @@ def read_field(t, ps, stream, endian):
         # LOB data is delivered via EXTDTA; QRYDTA contains a placeholder.
         # ps encodes the placeholder size (high bit = nullable, already handled above).
         ln = _extract_length(ps)
-        read(ln)  # consume placeholder bytes
-        return b''  # sentinel; replaced by EXTDTA data in connection._parse_response
+        placeholder = read(ln)
+        if len(placeholder) != ln:
+            raise ValueError("truncated LOB placeholder")
+        return _LobPlaceholder(int.from_bytes(placeholder[1:], byteorder='big'))
     elif t in (DRDA_TYPE_LOBCSBCS, DRDA_TYPE_NLOBCSBCS):
         # Same as above but for character LOBs (CLOB).
         ln = _extract_length(ps)
-        read(ln)  # consume placeholder bytes
-        return ''   # sentinel; replaced by EXTDTA data in connection._parse_response
+        placeholder = read(ln)
+        if len(placeholder) != ln:
+            raise ValueError("truncated LOB placeholder")
+        return _LobPlaceholder(int.from_bytes(placeholder[1:], byteorder='big'))
     else:
         raise ValueError("UnknownType(%s)" % hex(t))
 
