@@ -222,26 +222,72 @@ def read_dss(sock):
     dss_type = b[3] & 0b1111
     chained = b[3] & 0b01000000
     correlation_id = int.from_bytes(b[4:6],  byteorder='big')
-    obj_ln = int.from_bytes(_recv_from_sock(sock, 2), byteorder='big')
-    code_point = int.from_bytes(_recv_from_sock(sock, 2), byteorder='big')
+    if dss_ln & 0x8000 and dss_ln != 0xFFFF:
+        raise ConnectionError("invalid DSS length")
+    obj_ln_bytes = _recv_from_sock(sock, 2)
+    code_point_bytes = _recv_from_sock(sock, 2)
+    if len(obj_ln_bytes) != 2 or len(code_point_bytes) != 2:
+        raise ConnectionError("truncated DSS object header")
+    obj_ln = int.from_bytes(obj_ln_bytes, byteorder='big')
+    code_point = int.from_bytes(code_point_bytes, byteorder='big')
     more_data = False
 
     if dss_ln == 0xFFFF:
-        assert code_point == 0x241B     # QRYDTA
-        assert obj_ln == 32772      # 0x8004 protocol magic
-        obj = _recv_from_sock(sock, 32757)   # 0x7fff - 6 - 4
-        # !! assumes there is only 1 additional "page".. not sure what controls this
-        # !! worried it depends on QRYBLKSZ (which is 65535 below)
-        next_ln = int.from_bytes(_recv_from_sock(sock, 2), byteorder='big')
-        extra = _recv_from_sock(sock, next_ln-2)
-        obj += extra
-        if next_ln == 0x7ffe:
-            more_data = True
+        # Continued DSS segments are 32767 bytes; only the first segment
+        # contains the object-length and code-point fields.
+        obj_parts = []
+        first = _recv_from_sock(sock, 32757)
+        if len(first) != 32757:
+            raise ConnectionError("truncated DSS continuation segment")
+        obj_parts.append(first)
+        while True:
+            next_ln_bytes = _recv_from_sock(sock, 2)
+            if len(next_ln_bytes) != 2:
+                raise ConnectionError("truncated DSS continuation length")
+            next_ln = int.from_bytes(next_ln_bytes, byteorder='big')
+            continued = next_ln & 0x8000
+            segment_ln = next_ln & 0x7FFF
+            if segment_ln < 2:
+                raise ConnectionError("invalid DSS continuation length")
+            if continued and next_ln != 0xFFFF:
+                raise ConnectionError("invalid DSS continuation length")
+            segment = _recv_from_sock(sock, segment_ln - 2)
+            if len(segment) != segment_ln - 2:
+                raise ConnectionError("truncated DSS continuation segment")
+            obj_parts.append(segment)
+            if not continued:
+                more_data = code_point == cp.QRYDTA and segment_ln == 0x7FFE
+                break
+        obj = b''.join(obj_parts)
+        if obj_ln == 0x8008:
+            # Extended-length Layer-B objects include a four-byte payload length.
+            if len(obj) < 4:
+                raise ConnectionError("truncated DSS extended length")
+            extended_length = int.from_bytes(obj[:4], byteorder='big')
+            obj = obj[4:]
+            if len(obj) != extended_length:
+                raise ConnectionError("invalid extended DSS object length")
+        elif obj_ln == 0x8004:
+            pass
+        elif obj_ln & 0x8000:
+            raise ConnectionError("invalid DSS object length marker")
+        elif obj_ln < 4 or obj_ln != len(obj) + 4:
+            raise ConnectionError("invalid DSS object length")
     else:
-        obj = _recv_from_sock(sock, obj_ln - 4)
-        if (len(obj) != dss_ln - 10) or (obj_ln != dss_ln - 6):
+        obj = _recv_from_sock(sock, dss_ln - 10)
+        if len(obj) != dss_ln - 10:
             raise ConnectionError("invalid DSS packet from socket")
-        assert len(obj) == (obj_ln - 4)
+        if obj_ln == 0x8008:
+            if len(obj) < 4:
+                raise ConnectionError("truncated DSS extended length")
+            extended_length = int.from_bytes(obj[:4], byteorder='big')
+            obj = obj[4:]
+            if len(obj) != extended_length:
+                raise ConnectionError("invalid extended DSS object length")
+        elif obj_ln != 0x8004 and obj_ln & 0x8000:
+            raise ConnectionError("invalid DSS object length marker")
+        elif not obj_ln & 0x8000 and obj_ln != dss_ln - 6:
+            raise ConnectionError("invalid DSS object length")
 
     return dss_type, chained, correlation_id, code_point, obj, more_data
 
@@ -549,14 +595,7 @@ def packEXTDTA(data):
 
 
 def packOPNQRY_with_params(pkgid, pkgcnstkn, pkgsn, database, qryblksz):
-    return pack_dss_object(
-        cp.OPNQRY,
-        _packPKGNAMCSN(database, pkgid, pkgcnstkn, pkgsn) +
-        _pack_uint(cp.QRYBLKSZ, qryblksz, 4) +
-        _pack_uint(cp.MAXBLKEXT, qryblksz, 2) +
-        _pack_binary(cp.QRYCLSIMP, bytes([0x01])) +
-        _pack_binary(cp.DYNDTAFMT, bytes([0xf1]))
-    )
+    return packOPNQRY(pkgid, pkgcnstkn, pkgsn, database, qryblksz)
 
 
 def packOPNQRY(pkgid, pkgcnstkn, pkgsn, database, qryblksz):

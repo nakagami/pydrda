@@ -92,30 +92,11 @@ class Connection:
         qryinsid = 0         # query instance ID from OPNQRYRM, needed for CNTQRY on LOB queries
         cntqry_cur_id = 1    # correlation ID to use for CNTQRY (matches the OPNQRY request)
         extdta_list = []     # accumulate EXTDTA objects for LOB columns
+        qrydta = bytearray()
+        qrydta_more_data = False
         while True:
             while chained:
                 dss_type, chained, correlation_id, code_point, obj, more_data = ddm.read_dss(self.sock)
-                _X_chained = False
-                while more_data:
-                    # server is waiting for us to request more query data
-                    # may want to check code_point here
-                    ddm.write_request_dss(
-                        self.sock,
-                        ddm.packCNTQRY(
-                            self.pkgid, self.pkgcnstkn, self.pkgsn, self.database, self.qryblksz,
-                        ),
-                        1, False, True
-                    )
-                    _X_dss_type, _X_chained, _X_correlation_id, _X_xcode_point, extra_obj, more_data = ddm.read_dss(self.sock)
-                    obj += extra_obj
-                # Drain any chained packets (e.g. ENDQRYRM, SQLCARD) after the last page
-                while _X_chained:
-                    _X_dss_type, _X_chained, _X_correlation_id, _X_code_point, _drain_obj, _ = ddm.read_dss(self.sock)
-                    if _X_code_point == cp.ENDQRYRM:
-                        need_cntqry = False
-                    elif _X_code_point == cp.SQLCARD:
-                        if err is None:
-                            err, _ = ddm.parse_sqlcard(_drain_obj, self.encoding, self.endian)
                 if code_point == cp.SQLERRRM:
                     err_msg = ddm.parse_reply(obj).get(cp.SRVDGN)
                 elif code_point == cp.SQLCARD:
@@ -139,6 +120,7 @@ class Connection:
                     need_cntqry = True
                 elif code_point in (cp.ENDQRYRM, cp.ENDUOWRM):
                     more_data = False
+                    qrydta_more_data = False
                     need_cntqry = False
                 elif code_point == cp.EXTDTA:
                     extdta_list.append(obj)
@@ -150,20 +132,33 @@ class Connection:
                     # [(DRDA_TYPE_xxxx, size_binary), ...]
                     qrydsc = [(c[0], c[1:]) for c in [b[i:i+3] for i in range(0, len(b), 3)]]
                 elif code_point == cp.QRYDTA:
-                    stream = io.BytesIO(obj)
-                    try:
-                        while b := utils.read_from_stream(stream, 2):
-                            if b[0] != 0xff:
-                                break
-                            r = []
-                            for t, ps in qrydsc:
-                                v = utils.read_field(t, ps, stream, self.endian)
-                                r.append(v)
-                            results.append(tuple(r))
-                    except Exception:
-                        pass
+                    qrydta += obj
+                    qrydta_more_data = more_data
 
-            if need_cntqry:
+            if qrydta and not qrydta_more_data:
+                stream = io.BytesIO(qrydta)
+                while b := utils.read_from_stream(stream, 2):
+                    if b[0] != 0xff:
+                        break
+                    r = []
+                    for t, ps in qrydsc:
+                        v = utils.read_field(t, ps, stream, self.endian)
+                        r.append(v)
+                    results.append(tuple(r))
+                qrydta.clear()
+
+            if qrydta_more_data:
+                cntqry_pkt = ddm.packCNTQRY(
+                    self.pkgid, self.pkgcnstkn, self.pkgsn,
+                    self.database, self.qryblksz,
+                    qryinsid=qryinsid,
+                )
+                ddm.write_request_dss(
+                    self.sock, cntqry_pkt, cntqry_cur_id, False, True
+                )
+                qrydta_more_data = False
+                chained = True
+            elif need_cntqry:
                 cntqry_pkt = ddm.packCNTQRY(
                     self.pkgid, self.pkgcnstkn, self.pkgsn, self.database, self.qryblksz,
                     qryinsid=qryinsid,
@@ -178,38 +173,68 @@ class Connection:
             else:
                 break
 
-        if extdta_list and qrydsc and results:
+        if qrydsc and results:
             _inline_lob_types = (
                 utils.DRDA_TYPE_LOBBYTES, utils.DRDA_TYPE_NLOBBYTES,
                 utils.DRDA_TYPE_LOBCSBCS, utils.DRDA_TYPE_NLOBCSBCS,
             )
-            _lob_types = (
+            _lob_locator_types = (
                 utils.DRDA_TYPE_LOBLOC, utils.DRDA_TYPE_NLOBLOC,
                 utils.DRDA_TYPE_CLOBLOC, utils.DRDA_TYPE_NCLOBLOC,
                 utils.DRDA_TYPE_DBCSCLOBLOC, utils.DRDA_TYPE_NDBCSCLOBLOC,
-            ) + _inline_lob_types
+            )
             _clob_types = (
                 utils.DRDA_TYPE_CLOBLOC, utils.DRDA_TYPE_NCLOBLOC,
                 utils.DRDA_TYPE_DBCSCLOBLOC, utils.DRDA_TYPE_NDBCSCLOBLOC,
                 utils.DRDA_TYPE_LOBCSBCS, utils.DRDA_TYPE_NLOBCSBCS,
             )
-            lob_col_indices = [i for i, (t, _) in enumerate(qrydsc) if t in _lob_types]
+            _nullable_lob_types = (
+                utils.DRDA_TYPE_NLOBBYTES, utils.DRDA_TYPE_NLOBCSBCS,
+                utils.DRDA_TYPE_NLOBLOC, utils.DRDA_TYPE_NCLOBLOC,
+                utils.DRDA_TYPE_NDBCSCLOBLOC,
+            )
+            _dbcs_clob_types = (
+                utils.DRDA_TYPE_DBCSCLOBLOC, utils.DRDA_TYPE_NDBCSCLOBLOC,
+            )
+            lob_col_indices = [
+                i for i, (t, _) in enumerate(qrydsc)
+                if t in _inline_lob_types or t in _lob_locator_types
+            ]
             extdta_idx = 0
             for row_idx in range(len(results)):
                 row = list(results[row_idx])
                 for col_idx in lob_col_indices:
-                    if row[col_idx] is not None and extdta_idx < len(extdta_list):
-                        data = extdta_list[extdta_idx]
-                        if qrydsc[col_idx][0] in _inline_lob_types:
-                            # EXTDTA for inline LOBs has a leading status byte (0x00 = valid)
-                            data = data[1:]
-                        if qrydsc[col_idx][0] in _clob_types:
-                            if qrydsc[col_idx][0] in _inline_lob_types:
-                                data = data.decode('utf-8')
-                            else:
-                                data = data.decode(self.encoding)
-                        row[col_idx] = data
-                        extdta_idx += 1
+                    value = row[col_idx]
+                    if value is None:
+                        continue
+                    placeholder = isinstance(value, utils._LobPlaceholder)
+                    if qrydsc[col_idx][0] in _lob_locator_types:
+                        locator = int.from_bytes(value, byteorder=self.endian)
+                        if locator == 0:
+                            row[col_idx] = (
+                                '' if qrydsc[col_idx][0] in _clob_types else b''
+                            )
+                            continue
+                        if locator not in utils.LOB_BY_VALUE_MARKERS:
+                            continue
+                    if placeholder and value.length == 0:
+                        row[col_idx] = '' if qrydsc[col_idx][0] in _clob_types else b''
+                        continue
+                    if extdta_idx >= len(extdta_list):
+                        raise ConnectionError("missing EXTDTA for LOB column")
+                    data = extdta_list[extdta_idx]
+                    if qrydsc[col_idx][0] in _nullable_lob_types:
+                        data = data[1:]
+                    if qrydsc[col_idx][0] in _clob_types:
+                        if qrydsc[col_idx][0] in _dbcs_clob_types:
+                            data = data.decode('utf-16-be')
+                        elif qrydsc[col_idx][0] in (
+                            utils.DRDA_TYPE_CLOBLOC,
+                            utils.DRDA_TYPE_NCLOBLOC,
+                        ) or qrydsc[col_idx][0] in _inline_lob_types:
+                            data = data.decode('utf-8')
+                    row[col_idx] = data
+                    extdta_idx += 1
                 results[row_idx] = tuple(row)
 
         if err:

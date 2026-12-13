@@ -28,8 +28,12 @@ import struct
 import decimal
 import datetime
 import unittest
+from unittest import mock
 
 from drda import utils
+from drda import codepoint as cp
+from drda import ddm
+from drda.connection import Connection
 
 
 class TestDrdaTypeDecoding(unittest.TestCase):
@@ -241,16 +245,149 @@ class TestDrdaTypeDecoding(unittest.TestCase):
         self.assertEqual(utils.read_field(utils.DRDA_TYPE_ROWID, b'\x00\x08', stream, 'big'), rowid)
 
     def test_lob_placeholders(self):
-        """Test that LOB placeholder bytes are properly consumed and sentinels returned."""
-        # LOBBYTES consumes placeholder bytes (ps=4) and returns b''
-        stream = io.BytesIO(b'1234')
-        self.assertEqual(utils.read_field(utils.DRDA_TYPE_LOBBYTES, b'\x80\x04', stream, 'big'), b'')
-        self.assertEqual(stream.tell(), 4)
+        """Test that LOB placeholder bytes and lengths are preserved."""
+        stream = io.BytesIO(b'\x02\x00\x00\x00\x01')
+        placeholder = utils.read_field(
+            utils.DRDA_TYPE_LOBBYTES, b'\x80\x05', stream, 'big'
+        )
+        self.assertIsInstance(placeholder, utils._LobPlaceholder)
+        self.assertEqual(placeholder.length, 1)
+        self.assertEqual(stream.tell(), 5)
 
-        # LOBCSBCS consumes placeholder bytes and returns ''
-        stream = io.BytesIO(b'1234')
-        self.assertEqual(utils.read_field(utils.DRDA_TYPE_LOBCSBCS, b'\x80\x04', stream, 'big'), '')
-        self.assertEqual(stream.tell(), 4)
+        stream = io.BytesIO(b'\x02' + (16777216).to_bytes(4, 'big'))
+        placeholder = utils.read_field(
+            utils.DRDA_TYPE_LOBCSBCS, b'\x80\x05', stream, 'big'
+        )
+        self.assertIsInstance(placeholder, utils._LobPlaceholder)
+        self.assertEqual(placeholder.length, 16777216)
+        self.assertEqual(stream.tell(), 5)
+
+        stream = io.BytesIO(b'\x02' + (2**63 + 1).to_bytes(8, 'big'))
+        placeholder = utils.read_field(
+            utils.DRDA_TYPE_LOBCSBCS, b'\x80\x09', stream, 'big'
+        )
+        self.assertEqual(placeholder.length, 2**63 + 1)
+        self.assertEqual(stream.tell(), 9)
+
+    def test_lob_locator_does_not_require_extdta(self):
+        qrydsc = (
+            b'\x06\x76\xd0' +
+            bytes([utils.DRDA_TYPE_LOBLOC]) + b'\x00\x04'
+        )
+        qrydta = b'\xff\x00' + b'abcd'
+        responses = iter((
+            (0, True, 1, cp.QRYDSC, qrydsc, False),
+            (0, True, 1, cp.QRYDTA, qrydta, False),
+            (0, False, 1, cp.ENDQRYRM, b'', False),
+        ))
+        connection = Connection.__new__(Connection)
+        connection.sock = mock.Mock()
+        connection.encoding = 'utf-8'
+        connection.endian = 'big'
+        with mock.patch.object(ddm, 'read_dss', side_effect=responses):
+            rows, _, _ = connection._parse_response()
+        self.assertEqual(list(rows), [(b'abcd',)])
+
+    def test_lob_locator_by_value_consumes_extdta(self):
+        qrydsc = (
+            b'\x09\x76\xd0' +
+            bytes([utils.DRDA_TYPE_LOBLOC]) + b'\x00\x04' +
+            bytes([utils.DRDA_TYPE_CLOBLOC]) + b'\x00\x04'
+        )
+        qrydta = (
+            b'\xff\x00' +
+            (0x8004).to_bytes(4, byteorder='little') +
+            (0).to_bytes(4, byteorder='little')
+        )
+        responses = iter((
+            (0, True, 1, cp.QRYDSC, qrydsc, False),
+            (0, True, 1, cp.QRYDTA, qrydta, False),
+            (0, True, 1, cp.EXTDTA, b'payload', False),
+            (0, False, 1, cp.ENDQRYRM, b'', False),
+        ))
+        connection = Connection.__new__(Connection)
+        connection.sock = mock.Mock()
+        connection.encoding = 'utf-8'
+        connection.endian = 'little'
+        with mock.patch.object(ddm, 'read_dss', side_effect=responses):
+            rows, _, _ = connection._parse_response()
+        self.assertEqual(list(rows), [(b'payload', '')])
+
+    def test_all_lob_locator_markers_consume_extdta(self):
+        marker = (0x8000).to_bytes(4, byteorder='little')
+        qrydsc = (
+            b'\x09\x76\xd0' +
+            bytes([utils.DRDA_TYPE_LOBLOC]) + b'\x00\x04' +
+            bytes([utils.DRDA_TYPE_LOBLOC]) + b'\x00\x04'
+        )
+        responses = iter((
+            (0, True, 1, cp.QRYDSC, qrydsc, False),
+            (0, True, 1, cp.QRYDTA,
+             b'\xff\x00' + marker + marker, False),
+            (0, True, 1, cp.EXTDTA, b'first', False),
+            (0, True, 1, cp.EXTDTA, b'second', False),
+            (0, False, 1, cp.ENDQRYRM, b'', False),
+        ))
+        connection = Connection.__new__(Connection)
+        connection.sock = mock.Mock()
+        connection.encoding = 'cp500'
+        connection.endian = 'little'
+        with mock.patch.object(ddm, 'read_dss', side_effect=responses):
+            rows, _, _ = connection._parse_response()
+        self.assertEqual(list(rows), [(b'first', b'second')])
+
+    def test_nullable_clob_locator_decoding(self):
+        qrydsc = (
+            b'\x06\x76\xd0' +
+            bytes([utils.DRDA_TYPE_NCLOBLOC]) + b'\x00\x04'
+        )
+        responses = iter((
+            (0, True, 1, cp.QRYDSC, qrydsc, False),
+            (0, True, 1, cp.QRYDTA,
+             b'\xff\x00\x00' +
+             (0x8004).to_bytes(4, byteorder='little'), False),
+            (0, True, 1, cp.EXTDTA, b'\x00hello', False),
+            (0, False, 1, cp.ENDQRYRM, b'', False),
+        ))
+        connection = Connection.__new__(Connection)
+        connection.sock = mock.Mock()
+        connection.encoding = 'cp500'
+        connection.endian = 'little'
+        with mock.patch.object(ddm, 'read_dss', side_effect=responses):
+            rows, _, _ = connection._parse_response()
+        self.assertEqual(list(rows), [('hello',)])
+
+    def test_truncated_lob_placeholder_raises(self):
+        with self.assertRaisesRegex(ValueError, "truncated LOB placeholder"):
+            utils.read_field(
+                utils.DRDA_TYPE_LOBBYTES,
+                b'\x80\x05',
+                io.BytesIO(b'\x02'),
+                'big',
+            )
+
+    def test_chained_terminator_precedes_cntqry(self):
+        qrydsc = (
+            b'\x06\x76\xd0' +
+            bytes([utils.DRDA_TYPE_INTEGER]) + b'\x00\x04'
+        )
+        qrydta = b'\xff\x00' + (42).to_bytes(4, byteorder='big')
+        responses = iter((
+            (0, True, 1, cp.QRYDSC, qrydsc, False),
+            (0, True, 1, cp.QRYDTA, qrydta, True),
+            (0, False, 1, cp.ENDQRYRM, b'', False),
+        ))
+        connection = Connection.__new__(Connection)
+        connection.sock = mock.Mock()
+        connection.encoding = 'utf-8'
+        connection.endian = 'big'
+        with (
+            mock.patch.object(ddm, 'read_dss', side_effect=responses),
+            mock.patch.object(ddm, 'write_request_dss') as write,
+        ):
+            rows, _, _ = connection._parse_response()
+        self.assertEqual(list(rows), [(42,)])
+        write.assert_not_called()
 
     def test_unknown_type_raises_value_error(self):
         """Test that invalid DRDA type codes raise ValueError."""

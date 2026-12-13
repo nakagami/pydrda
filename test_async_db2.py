@@ -71,6 +71,32 @@ def _build_dss_frame(code_point, obj, cur_id=1, flag=1):
     )
 
 
+def _build_streaming_dss_frame(code_point, obj):
+    return (
+        (len(obj) + 10).to_bytes(2, byteorder='big') +
+        b'\xd0\x03\x00\x01' +
+        (0x8004).to_bytes(2, byteorder='big') +
+        code_point.to_bytes(2, byteorder='big') +
+        obj
+    )
+
+
+def _build_continued_dss_frame(code_point, obj_ln, obj):
+    body = obj
+    if obj_ln == 0x8008:
+        body = len(obj).to_bytes(4, byteorder='big') + body
+    first, remaining = body[:32757], body[32757:]
+    assert len(remaining) == 32764
+    return (
+        b'\xff\xff\xd0\x53\x00\x01' +
+        obj_ln.to_bytes(2, byteorder='big') +
+        code_point.to_bytes(2, byteorder='big') +
+        first +
+        (0x7FFE).to_bytes(2, byteorder='big') +
+        remaining
+    )
+
+
 class TestAsyncDSS(unittest.TestCase):
     """DSS packet read/write parity tests (no database server required)."""
 
@@ -127,6 +153,68 @@ class TestAsyncDSS(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_read_short_streaming_dss(self):
+        "streaming Layer-B marker is valid in one DSS"
+        frame = _build_streaming_dss_frame(cp.EXTDTA, b'abc')
+        expected = ddm.read_dss(FakeSock(frame))
+
+        async def run():
+            async def handle(reader, writer):
+                writer.write(frame)
+                await writer.drain()
+                writer.close()
+
+            server = await asyncio.start_server(handle, '127.0.0.1', 0)
+            port = server.sockets[0].getsockname()[1]
+            async with server:
+                stream = AsyncSocketStream('127.0.0.1', port)
+                await stream.connect()
+                result = await _read_dss(stream)
+                await stream.close()
+            return result
+
+        result = asyncio.run(run())
+        self.assertEqual(result, expected)
+        self.assertEqual(result[4], b'abc')
+        self.assertFalse(result[5])
+
+    def test_read_continued_dss(self):
+        "continued DSS must preserve payload and only page QRYDTA"
+        cases = (
+            (cp.QRYDTA, 0x8004, b'\xff\x00' + b'x' * 65519),
+            (cp.QRYDTA, 0x8008, b'\xff\x00' + b'x' * 65515),
+            (cp.EXTDTA, 0x8004, b'x' * 65521),
+            (cp.EXTDTA, 0x8008, b'x' * 65517),
+        )
+        for code_point, obj_ln, obj in cases:
+            with self.subTest(code_point=code_point, obj_ln=obj_ln):
+                frame = _build_continued_dss_frame(
+                    code_point, obj_ln, obj
+                )
+                expected = ddm.read_dss(FakeSock(frame))
+
+                async def run():
+                    async def handle(reader, writer):
+                        writer.write(frame)
+                        await writer.drain()
+                        writer.close()
+
+                    server = await asyncio.start_server(
+                        handle, '127.0.0.1', 0
+                    )
+                    port = server.sockets[0].getsockname()[1]
+                    async with server:
+                        stream = AsyncSocketStream('127.0.0.1', port)
+                        await stream.connect()
+                        result = await _read_dss(stream)
+                        await stream.close()
+                    return result
+
+                result = asyncio.run(run())
+                self.assertEqual(result, expected)
+                self.assertEqual(result[4], obj)
+                self.assertEqual(result[5], code_point == cp.QRYDTA)
+
     def test_invalid_dss(self):
         "async _read_dss must reject invalid DSS packets"
         async def run():
@@ -145,6 +233,153 @@ class TestAsyncDSS(unittest.TestCase):
                 await stream.close()
 
         asyncio.run(run())
+
+    def test_truncated_continued_dss(self):
+        "continued DSS must reject a short final segment"
+        prefix = (
+            b'\xff\xff\xd0\x53\x00\x01' +
+            (0x8004).to_bytes(2, byteorder='big') +
+            cp.EXTDTA.to_bytes(2, byteorder='big') +
+            b'x' * 32757 +
+            (14).to_bytes(2, byteorder='big') +
+            b'short'
+        )
+        with self.assertRaises(ConnectionError):
+            ddm.read_dss(FakeSock(prefix))
+
+        async def run():
+            async def handle(reader, writer):
+                writer.write(prefix)
+                await writer.drain()
+                writer.close()
+
+            server = await asyncio.start_server(handle, '127.0.0.1', 0)
+            port = server.sockets[0].getsockname()[1]
+            async with server:
+                stream = AsyncSocketStream('127.0.0.1', port)
+                await stream.connect()
+                with self.assertRaises(ConnectionError):
+                    await _read_dss(stream)
+                await stream.close()
+
+        asyncio.run(run())
+
+    def test_variable_continuation_lengths(self):
+        "DSS rejects noncanonical continuation lengths"
+        frame = (
+            b'\xff\xff\xd0\x53\x00\x01' +
+            (0x8004).to_bytes(2, byteorder='big') +
+            cp.EXTDTA.to_bytes(2, byteorder='big') +
+            b'x' * 32757 +
+            (0x8004).to_bytes(2, byteorder='big') +
+            b'xx' +
+            (0x0005).to_bytes(2, byteorder='big') +
+            b'xxx'
+        )
+        with self.assertRaises(ConnectionError):
+            ddm.read_dss(FakeSock(frame))
+
+        async def run():
+            async def handle(reader, writer):
+                writer.write(frame)
+                await writer.drain()
+                writer.close()
+
+            server = await asyncio.start_server(handle, '127.0.0.1', 0)
+            port = server.sockets[0].getsockname()[1]
+            async with server:
+                stream = AsyncSocketStream('127.0.0.1', port)
+                await stream.connect()
+                with self.assertRaises(ConnectionError):
+                    await _read_dss(stream)
+                await stream.close()
+
+        asyncio.run(run())
+
+    def test_invalid_object_length_markers(self):
+        frames = (
+            (
+                (13).to_bytes(2, byteorder='big') + b'\xd0\x03\x00\x01' +
+                (0x8005).to_bytes(2, byteorder='big') +
+                cp.EXTDTA.to_bytes(2, byteorder='big') + b'abc'
+            ),
+            (
+                b'\xff\xff\xd0\x53\x00\x01' +
+                (4).to_bytes(2, byteorder='big') +
+                cp.QRYDTA.to_bytes(2, byteorder='big') +
+                b'x' * 32757 + (3).to_bytes(2, byteorder='big') + b'y'
+            ),
+        )
+        for frame in frames:
+            with self.subTest(frame=frame[:10]):
+                with self.assertRaises(ConnectionError):
+                    ddm.read_dss(FakeSock(frame))
+
+    def test_invalid_initial_dss_length(self):
+        frame = (
+            (0x800A).to_bytes(2, byteorder='big') +
+            b'\xd0\x03\x00\x01'
+        )
+        with self.assertRaises(ConnectionError):
+            ddm.read_dss(FakeSock(frame))
+
+    def test_continued_ordinary_object(self):
+        obj = b'x' * 32763
+        frame = (
+            b'\xff\xff\xd0\x53\x00\x01' +
+            (0x7FFF).to_bytes(2, byteorder='big') +
+            cp.SQLCARD.to_bytes(2, byteorder='big') +
+            obj[:32757] +
+            (8).to_bytes(2, byteorder='big') +
+            obj[32757:]
+        )
+        self.assertEqual(ddm.read_dss(FakeSock(frame))[4], obj)
+
+        async def run():
+            async def handle(reader, writer):
+                writer.write(frame)
+                await writer.drain()
+                writer.close()
+
+            server = await asyncio.start_server(handle, '127.0.0.1', 0)
+            port = server.sockets[0].getsockname()[1]
+            async with server:
+                stream = AsyncSocketStream('127.0.0.1', port)
+                await stream.connect()
+                result = await _read_dss(stream)
+                await stream.close()
+            self.assertEqual(result[4], obj)
+
+        asyncio.run(run())
+
+    def test_truncated_layer_b_headers(self):
+        frames = (
+            b'\x00\x08\xd0\x03\x00\x01\x80\x04',
+            b'\x00\x08\xd0\x03\x00\x01\x00\x01',
+        )
+        for frame in frames:
+            with self.subTest(frame=frame):
+                with self.assertRaises(ConnectionError):
+                    ddm.read_dss(FakeSock(frame))
+
+                async def run():
+                    async def handle(reader, writer):
+                        writer.write(frame)
+                        await writer.drain()
+                        writer.close()
+
+                    server = await asyncio.start_server(
+                        handle, '127.0.0.1', 0
+                    )
+                    port = server.sockets[0].getsockname()[1]
+                    async with server:
+                        stream = AsyncSocketStream('127.0.0.1', port)
+                        await stream.connect()
+                        with self.assertRaises(ConnectionError):
+                            await _read_dss(stream)
+                        await stream.close()
+
+                asyncio.run(run())
 
 
 class TestAsyncBasic(unittest.IsolatedAsyncioTestCase):
@@ -227,6 +462,25 @@ class TestAsyncBasic(unittest.IsolatedAsyncioTestCase):
         cur = self.connection.cursor()
         with self.assertRaises(drda.OperationalError):
             await cur.execute("invalid query")
+
+    async def test_split_qrydta(self):
+        cur = self.connection.cursor()
+        try:
+            await cur.execute("DROP TABLE test_split_qrydta")
+        except drda.OperationalError:
+            pass
+        await cur.execute("""
+            CREATE TABLE test_split_qrydta (
+                s varchar(4096)
+            )
+        """)
+        value = "x" * 4096
+        for _ in range(20):
+            await cur.execute(
+                "INSERT INTO test_split_qrydta(s) VALUES(?)", [value]
+            )
+        await cur.execute("SELECT * FROM test_split_qrydta")
+        self.assertEqual(await cur.fetchall(), [(value,)] * 20)
 
     async def test_async_iterator(self):
         cur = self.connection.cursor()
@@ -318,6 +572,60 @@ class TestAsyncDataType(unittest.IsolatedAsyncioTestCase):
         """)
         await cur.execute("SELECT * FROM test_bool")
         self.assertEqual(await cur.fetchall(), [(True, False, None)])
+
+    async def test_parameterized_select_lobs_with_trailing_column(self):
+        cur = self.connection.cursor()
+        try:
+            await cur.execute("DROP TABLE test_parameterized_lob")
+        except drda.OperationalError:
+            pass
+        await cur.execute("""
+            CREATE TABLE test_parameterized_lob (
+                id int NOT NULL PRIMARY KEY,
+                b_not_null blob(100000) NOT NULL,
+                c_not_null clob(100000) NOT NULL,
+                b blob(100000),
+                c clob(100000),
+                created_at timestamp NOT NULL
+            )
+        """)
+        await cur.execute("""
+            INSERT INTO test_parameterized_lob VALUES
+                (1, BLOB(X'01'), 'not null', NULL, NULL,
+                 TIMESTAMP('2024-01-01 00:00:00')),
+                (2, CAST('' AS BLOB(100000)), '', CAST('' AS BLOB(100000)),
+                 '', TIMESTAMP('2024-01-02 00:00:00')),
+                (3, BLOB(X'0203'), 'required clob', BLOB(X'0405'),
+                 'optional clob',
+                 TIMESTAMP('2024-01-03 03:04:05.123456')),
+                (4, BLOB(X'06'),
+                 CAST(REPEAT('x', 30000) AS CLOB(100000)) ||
+                 CAST(REPEAT('x', 30000) AS CLOB(100000)) ||
+                 CAST(REPEAT('x', 10000) AS CLOB(100000)),
+                 NULL,
+                 CAST(REPEAT('x', 30000) AS CLOB(100000)) ||
+                 CAST(REPEAT('x', 30000) AS CLOB(100000)) ||
+                 CAST(REPEAT('x', 10000) AS CLOB(100000)),
+                 TIMESTAMP('2024-01-04 00:00:00'))
+        """)
+
+        await cur.execute("""
+            SELECT id, b_not_null, c_not_null, b, c, created_at
+            FROM test_parameterized_lob
+            WHERE id >= ?
+            ORDER BY id
+        """, [1])
+
+        self.assertEqual(await cur.fetchall(), [
+            (1, b'\x01', 'not null', None, None,
+             datetime.datetime(2024, 1, 1)),
+            (2, b'', '', b'', '', datetime.datetime(2024, 1, 2)),
+            (3, b'\x02\x03', 'required clob', b'\x04\x05',
+             'optional clob',
+             datetime.datetime(2024, 1, 3, 3, 4, 5, 123456)),
+            (4, b'\x06', 'x' * 70000, None, 'x' * 70000,
+             datetime.datetime(2024, 1, 4)),
+        ])
 
 
 if __name__ == "__main__":
